@@ -3,7 +3,10 @@ use crate::mutex::{Mutex, MutexGuard};
 use crate::signal::DynamicSignal;
 extern crate alloc;
 use alloc::collections::VecDeque;
-use core::fmt::Debug;
+use core::{
+    fmt::Debug,
+    panic::{RefUnwindSafe, UnwindSafe},
+};
 #[cfg(all(feature = "std-mutex", not(loom)))]
 use std::sync::{Mutex, MutexGuard};
 
@@ -41,23 +44,29 @@ unsafe impl<T: Send> Send for Internal<T> {}
 // threads, so an unbounded Sync impl would let !Send types (e.g. Rc) cross
 // thread boundaries through safe code.
 unsafe impl<T: Send> Sync for Internal<T> {}
+// A caught panic does not leave a broken channel behind: no code of `T`
+// runs while the channel lock is held (messages are only moved under it and
+// dropped after it is released), and unwinding releases the lock without
+// poisoning it (acquire_internal ignores the poison flag of the std mutex).
+impl<T> UnwindSafe for Internal<T> {}
+impl<T> RefUnwindSafe for Internal<T> {}
 
 impl<T> Internal<T> {
     #[inline(always)]
     pub(crate) unsafe fn drop(&self) {
         let _ = Box::from_raw(self.internal);
     }
-    /// Returns a channel internal with the required capacity
+    /// Returns a channel internal whose queue opens with room for
+    /// `initial_capacity` messages and holds at most `capacity` of them.
+    /// The queue buffer grows on demand between the two, see
+    /// [`ChannelInternal::enqueue`]. A `capacity` of `usize::MAX` acts like
+    /// there is no limit.
     #[inline(always)]
-    pub(crate) fn new(bounded: bool, capacity: usize) -> Internal<T> {
-        let mut abstract_capacity = capacity;
-        if !bounded {
-            // act like there is no limit
-            abstract_capacity = usize::MAX;
-        }
+    pub(crate) fn new(initial_capacity: usize, capacity: usize) -> Internal<T> {
+        debug_assert!(initial_capacity <= capacity);
         let wait_list_size = if capacity == 0 { 8 } else { 4 };
         let ret = ChannelInternal {
-            queue: VecDeque::with_capacity(capacity),
+            queue: VecDeque::with_capacity(initial_capacity),
             recv_blocking: false,
             wait_list: VecDeque::with_capacity(wait_list_size),
             recv_count: 1,
@@ -68,10 +77,7 @@ impl<T> Internal<T> {
 
         Internal {
             _guard: CacheGuard::new(()),
-            internal: Box::into_raw(Box::new((
-                Mutex::new(ret),
-                abstract_capacity,
-            ))),
+            internal: Box::into_raw(Box::new((Mutex::new(ret), capacity))),
         }
     }
 
@@ -80,6 +86,12 @@ impl<T> Internal<T> {
         // SAFETY: capacity is stored alongside the internal mutex as a read
         // only data
         unsafe { (*self.internal).1 }
+    }
+
+    /// Returns whether both handles point to the same channel.
+    #[inline(always)]
+    pub(crate) fn same_channel(&self, other: &Internal<T>) -> bool {
+        core::ptr::eq(self.internal, other.internal)
     }
 
     #[inline(always)]
@@ -260,7 +272,99 @@ impl<T> Cleanup<T> {
     }
 }
 
+/// Receives the message of every detached send signal and drops it, which
+/// completes the send operation of each waiting sender.
+///
+/// A message that panics on drop does not leave the senders after it
+/// waiting forever: they are completed while the panic unwinds.
+pub(crate) fn discard_sends<T>(senders: VecDeque<DynamicSignal<T>>) {
+    struct Remaining<T>(VecDeque<DynamicSignal<T>>);
+    impl<T> Remaining<T> {
+        fn complete(&mut self) {
+            while let Some(p) = self.0.pop_front() {
+                // SAFETY: the signals were detached from the waitlist under
+                // the lock, their owners can no longer cancel them, and
+                // this side receives from each of them exactly once.
+                drop(unsafe { p.recv() });
+            }
+        }
+    }
+    impl<T> Drop for Remaining<T> {
+        fn drop(&mut self) {
+            self.complete();
+        }
+    }
+    Remaining(senders).complete();
+}
+
+/// Smallest buffer a growing queue allocates, so a queue that opens without
+/// any slot does not reallocate on each of its first messages.
+const MIN_QUEUE_GROWTH: usize = 4;
+
 impl<T> ChannelInternal<T> {
+    /// Appends a message to the channel queue, growing the queue buffer
+    /// first when it has no free slot left. The caller must hold a queue
+    /// shorter than the channel capacity `cap`.
+    ///
+    /// Channels created with their whole buffer never take the growth path;
+    /// lazy and unbounded channels double their buffer here, lazy ones
+    /// without ever allocating more than `cap` slots.
+    #[inline(always)]
+    pub(crate) fn enqueue(&mut self, data: T, cap: usize) {
+        debug_assert!(self.queue.len() < cap);
+        if unlikely(self.queue.len() == self.queue.capacity()) {
+            self.grow_queue(self.queue.len() + 1, cap);
+        }
+        self.queue.push_back(data);
+    }
+
+    /// Moves messages from the front of `elements` to the channel queue
+    /// until the queue holds `cap` messages or `elements` is empty, growing
+    /// the queue buffer at most once.
+    #[inline(always)]
+    pub(crate) fn enqueue_from(
+        &mut self,
+        elements: &mut VecDeque<T>,
+        cap: usize,
+    ) {
+        let len = self.queue.len();
+        let count = cap.saturating_sub(len).min(elements.len());
+        if unlikely(len + count > self.queue.capacity()) {
+            self.grow_queue(len + count, cap);
+        }
+        self.queue.extend(elements.drain(..count));
+    }
+
+    /// Puts a message back at the front of the channel queue. This is the
+    /// only way the queue can hold more than `cap` messages: the message
+    /// was already delivered, so it is kept even when the queue is full.
+    #[cfg(feature = "async")]
+    #[cold]
+    pub(crate) fn requeue_front(&mut self, data: T, cap: usize) {
+        if self.queue.len() == self.queue.capacity() {
+            self.grow_queue(self.queue.len() + 1, cap);
+        }
+        self.queue.push_front(data);
+    }
+
+    /// Grows the queue buffer to hold at least `required` messages. The
+    /// buffer doubles, but never past the channel capacity `cap`: once the
+    /// buffer reached it, only a re-queued message can ask for more, and it
+    /// gets exactly the slot it needs instead of a second buffer worth of
+    /// memory.
+    #[cold]
+    #[inline(never)]
+    fn grow_queue(&mut self, required: usize, cap: usize) {
+        let target = self
+            .queue
+            .capacity()
+            .saturating_mul(2)
+            .max(MIN_QUEUE_GROWTH)
+            .min(cap)
+            .max(required);
+        self.queue.reserve_exact(target - self.queue.len());
+    }
+
     /// Detaches all waiting signals and optionally the queued data for
     /// termination, so the caller can terminate/drop them after releasing
     /// the channel lock.
@@ -333,6 +437,17 @@ impl<T> ChannelInternal<T> {
             return VecDeque::new();
         }
         core::mem::take(&mut self.wait_list)
+    }
+
+    /// Returns the count of send signals in the waitlist, which is the
+    /// count of signals the next [`Self::take_sends`] returns.
+    #[inline(always)]
+    pub(crate) fn waiting_sends(&self) -> usize {
+        if self.recv_blocking {
+            0
+        } else {
+            self.wait_list.len()
+        }
     }
 
     /// Adds new sender/receiver signal to the waitlist
@@ -495,7 +610,7 @@ mod async_acquire_tests {
     /// the executor thread.
     #[test]
     fn contended_lock_yields_instead_of_blocking() {
-        let internal = Internal::<u8>::new(false, 0);
+        let internal = Internal::<u8>::new(0, 0);
         // Hold the channel lock so the async acquisition has to back off.
         let guard = acquire_internal(&internal);
 
@@ -523,5 +638,164 @@ mod async_acquire_tests {
 
         // SAFETY: the channel is not shared and no operation is in flight.
         unsafe { internal.drop() };
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::acquire_internal;
+    use crate::{bounded, bounded_lazy, unbounded, Sender};
+
+    /// Count of slots the queue buffer of the channel has allocated.
+    fn allocated<T>(s: &Sender<T>) -> usize {
+        acquire_internal(&s.internal).queue.capacity()
+    }
+
+    /// Address of the queue buffer of the channel, valid for comparison
+    /// while the queue is empty.
+    fn buffer<T>(s: &Sender<T>) -> *const T {
+        acquire_internal(&s.internal).queue.as_slices().0.as_ptr()
+    }
+
+    #[test]
+    fn clear_keeps_queue_buffer() {
+        let (s, r) = bounded::<u64>(1000);
+        let buf = buffer(&s);
+        // An empty channel is left as it is
+        r.clear().unwrap();
+        assert_eq!((allocated(&s), buffer(&s)), (1000, buf));
+        for i in 0..1000 {
+            s.send(i).unwrap();
+        }
+        r.clear().unwrap();
+        assert_eq!(r.len(), 0);
+        assert_eq!((allocated(&s), buffer(&s)), (1000, buf));
+
+        // A grown queue keeps the buffer it has grown to
+        let (s, r) = unbounded::<u64>();
+        for i in 0..1000 {
+            s.send(i).unwrap();
+        }
+        let slots = allocated(&s);
+        assert!(slots >= 1000);
+        r.clear().unwrap();
+        let buf = buffer(&s);
+        assert_eq!(allocated(&s), slots);
+        for i in 0..1000 {
+            s.send(i).unwrap();
+        }
+        r.clear().unwrap();
+        assert_eq!((allocated(&s), buffer(&s)), (slots, buf));
+
+        // A lazy queue does not get more slots than it has grown to
+        let (s, r) = bounded_lazy::<u64>(3, 20);
+        for i in 0..5 {
+            s.send(i).unwrap();
+        }
+        r.clear().unwrap();
+        assert_eq!(allocated(&s), 6);
+        for i in 0..20 {
+            s.send(i).unwrap();
+        }
+        assert!(s.is_full());
+        assert_eq!(allocated(&s), 20);
+    }
+
+    #[test]
+    fn bounded_allocates_all_slots_at_construction() {
+        let (s, _r) = bounded::<u64>(1000);
+        assert_eq!(allocated(&s), 1000);
+        for i in 0..1000 {
+            s.send(i).unwrap();
+        }
+        assert_eq!(allocated(&s), 1000);
+    }
+
+    #[test]
+    fn lazy_opens_with_initial_slots() {
+        let (s, _r) = bounded_lazy::<[u8; 64]>(32, 10_000_000);
+        assert_eq!(allocated(&s), 32);
+        let (s, _r) = bounded_lazy::<[u8; 64]>(0, 10_000_000);
+        assert_eq!(allocated(&s), 0);
+        // an initial size above the upper bound is lowered to it
+        let (s, _r) = bounded_lazy::<u64>(100, 8);
+        assert_eq!(allocated(&s), 8);
+    }
+
+    #[test]
+    fn lazy_doubles_and_stops_at_upper_bound() {
+        let (s, _r) = bounded_lazy::<u64>(3, 20);
+        let mut steps = vec![allocated(&s)];
+        for i in 0..20 {
+            s.try_send(i).unwrap();
+            let slots = allocated(&s);
+            if slots != *steps.last().unwrap() {
+                steps.push(slots);
+            }
+        }
+        // the last step is cut to the upper bound instead of doubling
+        // past it
+        assert_eq!(steps, [3, 6, 12, 20]);
+        assert!(s.try_send(20).is_err());
+        assert_eq!(allocated(&s), 20);
+    }
+
+    #[test]
+    fn lazy_without_initial_slots_starts_small() {
+        let (s, _r) = bounded_lazy::<u64>(0, 100);
+        s.try_send(1).unwrap();
+        assert_eq!(allocated(&s), 4);
+        // never more slots than the upper bound, even for the first step
+        let (s, _r) = bounded_lazy::<u64>(0, 2);
+        s.try_send(1).unwrap();
+        assert_eq!(allocated(&s), 2);
+    }
+
+    #[test]
+    fn lazy_send_many_grows_once_to_what_it_needs() {
+        let (s, r) = bounded_lazy::<u64>(2, 1000);
+        let mut elements = (0..100).collect();
+        s.send_many(&mut elements).unwrap();
+        assert_eq!(allocated(&s), 100);
+        // a batch bigger than the room left stops at the upper bound
+        let (s2, _r2) = bounded_lazy::<u64>(2, 10);
+        let mut elements: std::collections::VecDeque<u64> = (0..10).collect();
+        s2.send_many(&mut elements).unwrap();
+        assert_eq!(allocated(&s2), 10);
+        for i in 0..100 {
+            assert_eq!(r.recv().unwrap(), i);
+        }
+    }
+
+    #[test]
+    fn unbounded_keeps_doubling() {
+        let (s, _r) = unbounded::<u64>();
+        assert_eq!(allocated(&s), 32);
+        for i in 0..33 {
+            s.send(i).unwrap();
+        }
+        assert_eq!(allocated(&s), 64);
+        for i in 0..32 {
+            s.send(i).unwrap();
+        }
+        assert_eq!(allocated(&s), 128);
+    }
+
+    /// A message re-queued above the capacity of a full queue takes
+    /// exactly one more slot instead of doubling the whole buffer.
+    #[cfg(feature = "async")]
+    #[test]
+    fn requeue_above_capacity_takes_one_slot() {
+        let (s, r) = bounded::<u64>(8);
+        for i in 1..=8 {
+            s.send(i).unwrap();
+        }
+        acquire_internal(&s.internal).requeue_front(0, 8);
+        assert_eq!(allocated(&s), 9);
+        assert_eq!(s.len(), 9);
+        assert!(s.is_full());
+        for i in 0..=8 {
+            assert_eq!(r.recv().unwrap(), i);
+        }
     }
 }

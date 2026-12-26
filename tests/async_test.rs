@@ -33,8 +33,8 @@ mod asyncs {
 
     use futures_core::FusedStream;
     use kanal::{
-        bounded_async, unbounded_async, AsyncReceiver, AsyncSender,
-        ReceiveError, SendError,
+        bounded_async, bounded_lazy_async, unbounded_async, AsyncReceiver,
+        AsyncSender, ReceiveError, SendError,
     };
 
     use crate::utils::*;
@@ -427,6 +427,204 @@ mod asyncs {
     }
 
     #[tokio::test]
+    async fn recv_future_drop_preserves_rendezvous_message() {
+        let (s, r) = new::<usize>(Some(0));
+        let mut fut = Box::pin(r.recv());
+        // register the receive signal in the waitlist
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // the sender completes by delivering directly into the registered
+        // future
+        s.send(1).await.unwrap();
+        // cancelling the future after the delivery must preserve the message
+        drop(fut);
+        assert_eq!(r.recv().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn recv_future_drop_redispatches_to_waiting_receiver() {
+        let (s, r) = new::<usize>(Some(0));
+        let mut fut1 = Box::pin(r.recv());
+        assert!(futures::poll!(fut1.as_mut()).is_pending());
+        // delivered directly into fut1
+        s.send(1).await.unwrap();
+        let mut fut2 = Box::pin(r.recv());
+        assert!(futures::poll!(fut2.as_mut()).is_pending());
+        // cancelling fut1 must hand the message over to the waiting fut2
+        drop(fut1);
+        match futures::poll!(fut2.as_mut()) {
+            std::task::Poll::Ready(v) => assert_eq!(v.unwrap(), 1),
+            std::task::Poll::Pending => panic!("message was not redispatched"),
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_future_drop_conserves_message_drop_count() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        {
+            let (s, r) = new(Some(0));
+            let mut fut = Box::pin(r.recv());
+            assert!(futures::poll!(fut.as_mut()).is_pending());
+            s.send(DropTester::new(counter.clone(), 7)).await.unwrap();
+            drop(fut);
+            // the message survived the cancellation and is received exactly
+            // once
+            let v = r.recv().await.unwrap();
+            assert_eq!(counter.load(Ordering::SeqCst), 0);
+            drop(v);
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn send_many_drop_reclaims_in_flight_element() {
+        let (s, r) = new::<usize>(Some(0));
+        let mut elements: VecDeque<usize> = (0..4).collect();
+        {
+            let mut fut = Box::pin(s.send_many(&mut elements));
+            // rendezvous channel with no receiver: the first element moves
+            // into the wait queue
+            assert!(futures::poll!(fut.as_mut()).is_pending());
+        }
+        // cancellation must reclaim the in-flight element into the deque
+        assert_eq!(elements, VecDeque::from(vec![0, 1, 2, 3]));
+        drop(r);
+    }
+
+    #[tokio::test]
+    async fn futures_are_fused_after_completion() {
+        use futures_core::FusedFuture;
+        let (s, r) = new::<usize>(Some(1));
+        let mut send_fut = Box::pin(s.send(1));
+        assert!(!send_fut.is_terminated());
+        assert!(futures::poll!(send_fut.as_mut()).is_ready());
+        assert!(send_fut.is_terminated());
+        let mut recv_fut = Box::pin(r.recv());
+        assert!(!recv_fut.is_terminated());
+        assert!(futures::poll!(recv_fut.as_mut()).is_ready());
+        assert!(recv_fut.is_terminated());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aggressive_recv_cancellation_loses_no_messages() {
+        const N: usize = if cfg!(miri) { 16 } else { 1000 };
+        let (s, r) = new::<usize>(Some(0));
+        let sender = tokio::spawn(async move {
+            for i in 0..N {
+                s.send(i).await.unwrap();
+            }
+        });
+        let mut sum = 0usize;
+        let mut received = 0usize;
+        while received < N {
+            {
+                let mut fut = Box::pin(r.recv());
+                if let std::task::Poll::Ready(v) = futures::poll!(fut.as_mut())
+                {
+                    sum += v.unwrap();
+                    received += 1;
+                    continue;
+                }
+                // fut dropped here, racing a possible in-flight delivery
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sum, (0..N).sum::<usize>());
+        sender.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn select_cancellation_loses_no_messages() {
+        const N: usize = if cfg!(miri) { 16 } else { 1000 };
+        let (s, r) = new::<usize>(Some(0));
+        let sender = tokio::spawn(async move {
+            for i in 0..N {
+                s.send(i).await.unwrap();
+            }
+        });
+        let mut sum = 0usize;
+        let mut received = 0usize;
+        while received < N {
+            tokio::select! {
+                v = r.recv() => {
+                    sum += v.unwrap();
+                    received += 1;
+                }
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        assert_eq!(sum, (0..N).sum::<usize>());
+        sender.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recv_future_drop_after_close_drops_message() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (s, r) = new(Some(0));
+        let mut fut = Box::pin(r.recv());
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // delivered directly into the registered future
+        s.send(DropTester::new(counter.clone(), 7)).await.unwrap();
+        r.close().unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        // nobody can receive from the closed channel anymore, so the
+        // cancelled future must drop the message instead of parking it in
+        // the channel until the last instance is gone
+        drop(fut);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(r.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn iter_stays_fused_after_requeue() {
+        let (s, r) = new::<usize>(Some(0));
+        let mut fut = Box::pin(r.recv());
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // delivered directly into the registered future
+        s.send(1).await.unwrap();
+        drop(s);
+        let sync_r = r.clone_sync();
+        let mut iter = sync_r.iter();
+        // no sender and nothing in the queue
+        assert_eq!(iter.next(), None);
+        // the cancelled future puts its message back to the queue
+        drop(fut);
+        assert_eq!(r.len(), 1);
+        assert_eq!(iter.next(), None);
+        assert_eq!(sync_r.recv(), Ok(1));
+    }
+
+    #[test]
+    fn same_channel_async() {
+        let (s, r) = new::<usize>(Some(1));
+        let (s2, r2) = new::<usize>(Some(1));
+        assert!(s.same_channel(&s.clone()));
+        assert!(r.same_channel(&r.clone()));
+        assert!(s.same_channel(s.clone_sync().as_async()));
+        assert!(r.as_sync().same_channel(&r.clone_sync()));
+        assert!(!s.same_channel(&s2));
+        assert!(!r.same_channel(&r2));
+    }
+
+    #[tokio::test]
+    async fn recv_future_drop_requeue_keeps_full_channel_full() {
+        let (s, r) = new::<usize>(Some(1));
+        let mut fut = Box::pin(r.recv());
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // delivered directly into the registered future
+        s.send(1).await.unwrap();
+        // takes the only slot of the queue
+        s.send(2).await.unwrap();
+        assert!(s.is_full());
+        // the re-queued message holds the queue one above the capacity
+        drop(fut);
+        assert_eq!(r.len(), 2);
+        assert!(s.is_full());
+        assert!(s.try_send(3).unwrap_err().is_timeout());
+        assert_eq!(r.recv().await.unwrap(), 1);
+        assert_eq!(r.recv().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
     async fn drop_test_send_to_closed() {
         let (s, r) = new(Some(10));
         r.close().unwrap();
@@ -579,6 +777,26 @@ mod asyncs {
         assert_eq!(stream.next().await, None);
         assert!(stream.is_terminated());
         assert_eq!(stream.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn stream_not_terminated_while_holding_delivered_message() {
+        use futures::stream::StreamExt;
+        let (s, r) = new::<usize>(Some(0));
+        let mut stream = r.stream();
+        // register the receive signal of the stream in the waitlist
+        assert!(futures::poll!(stream.next()).is_pending());
+        // delivered directly into the stream, then the send side closes
+        // with an empty queue
+        s.send(1).await.unwrap();
+        drop(s);
+        assert!(r.is_terminated());
+        // the stream still has a message to yield, a fused consumer must
+        // keep polling it
+        assert!(!stream.is_terminated());
+        assert_eq!(stream.next().await, Some(1));
+        assert_eq!(stream.next().await, None);
+        assert!(stream.is_terminated());
     }
 
     async fn two_msg(size: usize) {
@@ -763,5 +981,218 @@ mod asyncs {
         // now the channel is terminated
         assert!(r.drain_into_blocking(&mut buf).await.is_err());
         assert_eq!(buf, vec![0]);
+    }
+
+    // Lazily allocated bounded channel tests
+
+    #[tokio::test]
+    async fn bounded_lazy_enforces_upper_bound() {
+        let (s, r) = bounded_lazy_async::<usize>(1, 4);
+        assert!(s.is_bounded());
+        assert_eq!(s.capacity(), 4);
+        // the queue grows from its single initial slot up to the upper
+        // bound, none of these sends has to wait
+        for i in 0..4 {
+            let mut fut = Box::pin(s.send(i));
+            assert!(futures::poll!(fut.as_mut()).is_ready());
+        }
+        assert!(s.is_full());
+        assert!(s.try_send(4).unwrap_err().is_timeout());
+        // at the upper bound the send waits for the receiver
+        let mut fut = Box::pin(s.send(4));
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        assert_eq!(r.len(), 4);
+        assert_eq!(r.recv().await.unwrap(), 0);
+        fut.await.unwrap();
+        for i in 1..5 {
+            assert_eq!(r.recv().await.unwrap(), i);
+        }
+        assert_eq!(r.try_recv().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn bounded_lazy_send_many() {
+        let (s, r) = bounded_lazy_async::<usize>(2, 100);
+        let h = tokio::spawn(async move {
+            let mut msgs = (0..1000).collect::<VecDeque<usize>>();
+            // fills the queue up to the upper bound in one step and waits
+            // with the rest
+            s.send_many(&mut msgs).await.unwrap();
+            assert!(msgs.is_empty());
+        });
+        for i in 0..1000 {
+            assert_eq!(r.recv().await.unwrap(), i);
+        }
+        h.await.unwrap();
+        assert_eq!(r.recv().await, Err(ReceiveError()));
+    }
+
+    #[tokio::test]
+    async fn bounded_lazy_drain_into_blocking() {
+        let (s, r) = bounded_lazy_async::<usize>(0, 16);
+        tokio::spawn(async move {
+            for i in 0..1000 {
+                s.send(i).await.unwrap();
+            }
+        });
+        let mut buf = Vec::new();
+        while buf.len() < 1000 {
+            r.drain_into_blocking(&mut buf).await.unwrap();
+        }
+        assert_eq!(buf, (0..1000).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn bounded_lazy_drop_test_in_queue() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (s, r) = bounded_lazy_async(1, 100);
+        for _ in 0..100 {
+            s.send(DropTester::new(counter.clone(), 1234))
+                .await
+                .unwrap();
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        r.close().unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 100_usize);
+    }
+
+    #[tokio::test]
+    async fn seq_lazy() {
+        let (tx, rx) = bounded_lazy_async(0, MESSAGES);
+
+        for _i in 0..MESSAGES {
+            tx.send(Box::new(1)).await.unwrap();
+        }
+
+        for _ in 0..MESSAGES {
+            assert_eq!(rx.recv().await.unwrap(), Box::new(1));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spsc_lazy() {
+        let (tx, rx) = bounded_lazy_async(0, 1024);
+
+        tokio::spawn(async move {
+            for i in 0..MESSAGES {
+                tx.send(Box::new(i)).await.unwrap();
+            }
+        });
+
+        for i in 0..MESSAGES {
+            assert_eq!(rx.recv().await.unwrap(), Box::new(i));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn mpmc_lazy() {
+        let (tx, rx) = bounded_lazy_async(1, 64);
+        let mut list = Vec::new();
+        for _ in 0..THREADS {
+            let tx = tx.clone();
+            let h = tokio::spawn(async move {
+                for _i in 0..MESSAGES / THREADS {
+                    tx.send(Box::new(1)).await.unwrap();
+                }
+            });
+            list.push(h);
+        }
+
+        for _ in 0..THREADS {
+            let rx = rx.clone();
+            let h = tokio::spawn(async move {
+                for _i in 0..MESSAGES / THREADS {
+                    assert_eq!(rx.recv().await.unwrap(), Box::new(1));
+                }
+            });
+            list.push(h);
+        }
+
+        for h in list {
+            h.await.unwrap();
+        }
+    }
+
+    // Clear tests
+
+    #[tokio::test]
+    async fn clear_completes_suspended_senders() {
+        let (s, r) = bounded_async::<usize>(1);
+        s.send(0).await.unwrap();
+        let mut first = Box::pin(s.send(1));
+        let mut second = Box::pin(s.send(2));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        r.clear().unwrap();
+        // the suspended sends complete as if their messages were received
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(r.len(), 0);
+        assert_eq!(r.try_recv().unwrap(), None);
+        // the channel stays open
+        s.send(3).await.unwrap();
+        assert_eq!(r.recv().await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn clear_discards_one_element_of_suspended_send_many() {
+        let (s, r) = bounded_async::<usize>(0);
+        let mut elements: VecDeque<usize> = (0..5).collect();
+        let mut fut = Box::pin(s.send_many(&mut elements));
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // only the element the future is offering is available to clear
+        r.clear().unwrap();
+        let (sent, received) = tokio::join!(fut, async {
+            let mut received = Vec::new();
+            for _ in 0..4 {
+                received.push(r.recv().await.unwrap());
+            }
+            received
+        });
+        sent.unwrap();
+        assert_eq!(received, vec![1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn clear_drops_each_message_once() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (s, r) = bounded_async(2);
+        s.send(DropTester::new(counter.clone(), 1)).await.unwrap();
+        s.send(DropTester::new(counter.clone(), 2)).await.unwrap();
+        let mut fut = Box::pin(s.send(DropTester::new(counter.clone(), 3)));
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        r.clear().unwrap();
+        fut.await.unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+        assert_eq!(r.clone_sync().clear(), Ok(()));
+        r.close().unwrap();
+        assert_eq!(r.clear(), Err(ReceiveError()));
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clear_races_cancelled_senders() {
+        let (s, r) = bounded_async::<[usize; 4]>(0);
+        let mut list = Vec::new();
+        for _ in 0..4 {
+            let s = s.clone();
+            list.push(tokio::spawn(async move {
+                for i in 0..2000 {
+                    let _ = tokio::time::timeout(
+                        Duration::from_micros(50),
+                        s.send([i; 4]),
+                    )
+                    .await;
+                }
+            }));
+        }
+        drop(s);
+        while r.sender_count() > 0 {
+            r.clear().unwrap();
+            tokio::task::yield_now().await;
+        }
+        for h in list {
+            h.await.unwrap();
+        }
     }
 }

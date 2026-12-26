@@ -3,7 +3,7 @@ use core::{
 };
 
 use branches::unlikely;
-use futures_core::{FusedStream, Future, Stream};
+use futures_core::{FusedFuture, FusedStream, Future, Stream};
 
 use crate::{
     async_backoff::AsyncWait,
@@ -57,6 +57,14 @@ impl FutureState {
 
 /// SendFuture is a future for sending an object to a channel asynchronously.
 /// It must be polled to complete the send operation.
+///
+/// # Cancel safety
+///
+/// Dropping an incomplete `SendFuture` (e.g. when it loses a `select!`
+/// race) never loses the message into the void: either the send is
+/// cancelled and the message is dropped in place, or a receiver had
+/// already committed to taking it, in which case the delivery completes.
+/// Note that a cancelled send therefore may still deliver its message.
 #[must_use = "futures do nothing unless you .await or poll them"]
 pub struct SendFuture<'a, T> {
     internal: &'a Internal<T>,
@@ -164,7 +172,7 @@ impl<T> Future for SendFuture<'_, T> {
                 if cap > 0 && internal.queue.len() < cap {
                     this.sig.set_state_relaxed(FutureState::Done);
                     // SAFETY: data is inited and available from constructor
-                    internal.queue.push_back(unsafe { this.sig.assume_init() });
+                    internal.enqueue(unsafe { this.sig.assume_init() }, cap);
                     drop(internal);
                     return Poll::Ready(Ok(()));
                 }
@@ -251,8 +259,24 @@ impl<T> Future for SendFuture<'_, T> {
     }
 }
 
+impl<T> FusedFuture for SendFuture<'_, T> {
+    #[inline(always)]
+    fn is_terminated(&self) -> bool {
+        self.sig.state().is_done()
+    }
+}
+
 /// ReceiveFuture is a future for receiving an object from a channel
 /// asynchronously. It must be polled to complete the receive operation.
+///
+/// # Cancel safety
+///
+/// Dropping an incomplete `ReceiveFuture` (e.g. when it loses a `select!`
+/// race) never loses a message: if a sender had already delivered a
+/// message into the cancelled future, the message is handed to the next
+/// waiting receiver, or re-queued at the front of the channel queue
+/// otherwise, preserving FIFO order. The re-queue may transiently hold
+/// one message above the channel capacity, even for rendezvous channels.
 #[must_use = "futures do nothing unless you .await or poll them"]
 pub struct ReceiveFuture<'a, T> {
     is_stream: bool,
@@ -278,28 +302,38 @@ impl<T> Drop for ReceiveFuture<'_, T> {
             // either it is unregistered or a sender got signal ownership,
             // receiver should wait until the response
             if !state.is_unregistered() && self.sig.blocking_wait() {
-                // got ownership of data that is not going to be used ever
-                // again, so drop it this is actually a bug in
-                // user code but we should handle it gracefully
-                // and we warn user in debug mode
-                // SAFETY: data is not moved it's safe to drop it or put it back
-                // to the channel queue
-                unsafe {
-                    if self.internal.capacity() == 0 {
-                        #[cfg(debug_assertions)]
-                        println!(
-                            "warning: ReceiveFuture dropped while send operation is in progress"
-                        );
-                        self.sig.drop_data();
-                    } else {
-                        // fallback: push it back to the front of the channel
-                        // queue to avoid losing it; this may transiently
-                        // exceed the channel capacity by one element, which
-                        // is preferable to dropping delivered data
-                        acquire_internal(self.internal)
-                            .queue
-                            .push_front(self.sig.assume_init())
-                    }
+                // A sender committed a message into this future, but the
+                // future is cancelled before returning it (e.g. it lost a
+                // select! race). The sender already observed a successful
+                // delivery, so the message must survive: hand it to the next
+                // waiting receiver if one exists, otherwise re-queue it at
+                // the front of the channel queue. The re-queue may hold one
+                // message above the channel capacity (even for rendezvous
+                // channels); every receive path drains the queue first,
+                // preserving FIFO order.
+                let cap = self.internal.capacity();
+                let mut internal = acquire_internal(self.internal);
+                if unlikely(internal.recv_count == 0) {
+                    // The channel was closed after the delivery: no receive
+                    // can succeed anymore, so a re-queued message would stay
+                    // out of reach until the last channel instance is gone.
+                    // Drop it like close() dropped the queued messages,
+                    // outside of the critical section.
+                    drop(internal);
+                    // SAFETY: the message was delivered into this future and
+                    // never moved out
+                    unsafe { self.sig.drop_data() }
+                } else if let Some(receiver) = internal.next_recv() {
+                    drop(internal);
+                    // SAFETY: the message was delivered into this future and
+                    // never moved out; the detached receiver signal is owned
+                    // and completed exactly once
+                    unsafe { receiver.send(self.sig.assume_init()) }
+                } else {
+                    // SAFETY: the message was delivered into this future and
+                    // never moved out
+                    internal
+                        .requeue_front(unsafe { self.sig.assume_init() }, cap);
                 }
             }
         }
@@ -371,6 +405,19 @@ impl<T> Future for ReceiveFuture<'_, T> {
                             notify.notify();
                             return Poll::Ready(Ok(v));
                         }
+                    } else if unlikely(!internal.queue.is_empty()) {
+                        // A message delivered into a cancelled ReceiveFuture
+                        // was re-queued by its drop; even rendezvous channels
+                        // must consume it (before the closed checks, so it is
+                        // never stranded behind a "closed" error).
+                        // SAFETY: the queue was checked as non-empty under the
+                        // lock
+                        let v = unsafe {
+                            internal.queue.pop_front().unwrap_unchecked()
+                        };
+                        drop(internal);
+                        this.sig.set_state_relaxed(FutureState::Done);
+                        return Poll::Ready(Ok(v));
                     }
                     if let Some(t) = internal.next_send() {
                         drop(internal);
@@ -473,6 +520,13 @@ impl<T> Future for ReceiveFuture<'_, T> {
     }
 }
 
+impl<T> FusedFuture for ReceiveFuture<'_, T> {
+    #[inline(always)]
+    fn is_terminated(&self) -> bool {
+        self.sig.state().is_done()
+    }
+}
+
 /// ReceiveStream is a stream for receiving objects from a channel
 /// asynchronously.
 pub struct ReceiveStream<'a, T: 'a> {
@@ -514,7 +568,17 @@ impl<T> Stream for ReceiveStream<'_, T> {
 
 impl<T> FusedStream for ReceiveStream<'_, T> {
     fn is_terminated(&self) -> bool {
-        self.receiver.is_terminated()
+        if self.terminated {
+            return true;
+        }
+        match self.future.sig.state() {
+            // The receive of the stream is registered in the waitlist or
+            // already completed by a sender: the next poll resolves it,
+            // possibly with a message that was delivered right before the
+            // channel got terminated, so the stream must still be polled.
+            FutureState::Pending | FutureState::Success => false,
+            _ => self.receiver.is_terminated(),
+        }
     }
 }
 
@@ -577,9 +641,12 @@ impl<'a, 'b, T> DrainIntoFuture<'a, 'b, T> {
         let Some(mut internal) = try_acquire_internal(self.internal) else {
             return 0;
         };
-        let senders = internal.take_sends();
-        let available = internal.queue.len() + senders.len();
+        // Reserve before the senders are detached: a reserve that panics
+        // on a capacity overflow leaves them in the waitlist, detached
+        // they would wait forever.
+        let available = internal.queue.len() + internal.waiting_sends();
         self.vec.reserve(available);
+        let senders = internal.take_sends();
         self.vec.extend(internal.queue.drain(..));
         drop(internal);
         for p in senders {
@@ -639,13 +706,16 @@ impl<T> Future for DrainIntoFuture<'_, '_, T> {
                     this.sig.set_state_relaxed(FutureState::Done);
                     return Poll::Ready(Err(ReceiveError()));
                 }
+                let available = internal.queue.len() + internal.waiting_sends();
+                // Reserve before the senders are detached: a reserve that
+                // panics on a capacity overflow leaves them in the
+                // waitlist, detached they would wait forever.
+                this.vec.reserve(available);
                 // Take the waiting senders and complete them after
                 // releasing the lock, so wake side effects never run inside
                 // the critical section.
                 let senders = internal.take_sends();
-                let available = internal.queue.len() + senders.len();
                 if available > 0 {
-                    this.vec.reserve(available);
                     this.vec.extend(internal.queue.drain(..));
                     drop(internal);
                     this.sig.set_state_relaxed(FutureState::Done);
@@ -750,6 +820,13 @@ impl<T> Future for DrainIntoFuture<'_, '_, T> {
     }
 }
 
+impl<T> FusedFuture for DrainIntoFuture<'_, '_, T> {
+    #[inline(always)]
+    fn is_terminated(&self) -> bool {
+        self.sig.state().is_done()
+    }
+}
+
 /// SendManyFuture is a future for sending multiple objects to a channel
 /// asynchronously. It must be polled to complete the send operation.
 #[must_use = "futures do nothing unless you .await or poll them"]
@@ -786,6 +863,47 @@ impl<'a, 'b, T> SendManyFuture<'a, 'b, T> {
             in_wait_queue: false,
             wait: AsyncWait::new(),
             _pinned: PhantomPinned,
+        }
+    }
+}
+
+impl<T> Drop for SendManyFuture<'_, '_, T> {
+    fn drop(&mut self) {
+        // An element is held by the inner future only while it sits in the
+        // wait queue; outside of that all pending elements live in
+        // `elements` and are simply left with the caller.
+        if !self.in_wait_queue {
+            return;
+        }
+        let fut = self.fut.get_mut();
+        let state = fut.sig.state();
+        if state.is_done() {
+            return;
+        }
+        // in_wait_queue implies the signal was registered (reset_send stores
+        // Pending before push_signal), so the state here is Pending, Success
+        // or Failure. Reclaim the in-flight element back into the caller's
+        // deque instead of destroying it, so cancellation leaves every
+        // unsent element in `elements`.
+        let reclaim = if state.is_pending()
+            && acquire_internal(self.internal)
+                .cancel_send_signal(fut.sig.as_tagged_ptr())
+        {
+            // cancelled in time, the element never moved
+            true
+        } else {
+            // A receiver popped the signal and is committed to consuming
+            // (or terminating) it; wait for the outcome. On termination the
+            // element failed to move and is reclaimed.
+            !fut.sig.blocking_wait()
+        };
+        // mark the inner future finished so its own drop does not touch the
+        // delivered (or moved out below) element again
+        fut.sig.set_state_relaxed(FutureState::Done);
+        if reclaim {
+            // SAFETY: the element failed to move to a receiver and this
+            // future is its only owner
+            self.elements.push_front(unsafe { fut.sig.assume_init() });
         }
     }
 }
@@ -879,16 +997,7 @@ impl<'a, 'b, T> Future for SendManyFuture<'a, 'b, T> {
             //    capacity).
             // -----------------------------------------------------------------
             if cap > 0 {
-                while internal.queue.len() < cap {
-                    if let Some(v) = this.elements.pop_front() {
-                        internal.queue.push_back(v);
-                    } else {
-                        // All elements have been queued.
-                        drop(internal);
-                        this.finished = true;
-                        return Poll::Ready(Ok(()));
-                    }
-                }
+                internal.enqueue_from(this.elements, cap);
             }
 
             // -----------------------------------------------------------------
@@ -926,5 +1035,12 @@ impl<'a, 'b, T> Future for SendManyFuture<'a, 'b, T> {
                 return Poll::Ready(Ok(()));
             }
         }
+    }
+}
+
+impl<T> FusedFuture for SendManyFuture<'_, '_, T> {
+    #[inline(always)]
+    fn is_terminated(&self) -> bool {
+        self.finished
     }
 }

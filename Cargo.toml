@@ -1,6 +1,6 @@
 [package]
 name = "kanal"
-version = "0.2.0-beta1"
+version = "0.2.0-beta2"
 edition = "2021"
 authors = ["Khashayar Fereidani"]
 description = "The fast sync and async channel that Rust deserves"
@@ -12,10 +12,10 @@ license = "MIT"
 readme = "README.md"
 
 [dependencies]
-branches = "0.4"
+branches = "0.5"
 cacheguard = "0.1"
 futures-core = { version = "0.3", optional = true }
-lock_api = "0.4"
+lock_api = "0.5"
 
 # Runtime timers and runtime crates are only needed by real (non-loom) builds.
 # Keeping them out of the loom dependency graph also keeps the global

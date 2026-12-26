@@ -26,13 +26,17 @@ use core::{
     pin::pin,
     time::Duration,
 };
-use std::{collections::VecDeque, time::Instant};
+extern crate alloc;
+use alloc::collections::VecDeque;
+use std::time::Instant;
 
 use branches::unlikely;
 pub use error::*;
 #[cfg(feature = "async")]
 pub use future::*;
-use internal::{acquire_internal, try_acquire_internal, Internal};
+use internal::{
+    acquire_internal, discard_sends, try_acquire_internal, Internal,
+};
 use pointer::KanalPtr;
 use signal::*;
 
@@ -145,6 +149,11 @@ macro_rules! shared_impl {
         }
         /// Returns length of the queue.
         ///
+        /// After an async receive was cancelled while a sender was
+        /// delivering to it, the re-queued message may hold the length one
+        /// above the channel capacity until it is received; a rendezvous
+        /// channel can therefore report a length of 1.
+        ///
         /// # Examples
         ///
         /// ```
@@ -183,11 +192,15 @@ macro_rules! shared_impl {
         /// assert_eq!(r.is_full(), true);
         /// ```
         pub fn is_full(&self) -> bool {
-            self.internal.capacity()
-                == acquire_internal(&self.internal).queue.len()
+            // not an equality check: a message re-queued by a cancelled
+            // async receive can hold the queue above the capacity
+            acquire_internal(&self.internal).queue.len()
+                >= self.internal.capacity()
         }
         /// Returns capacity of channel (not the queue)
         /// for unbounded channels, it will return usize::MAX.
+        /// For channels created with `bounded_lazy` it returns the upper
+        /// bound, not the size of the currently allocated queue.
         ///
         /// # Examples
         ///
@@ -200,6 +213,11 @@ macro_rules! shared_impl {
         /// let (s, r) = kanal::unbounded::<u64>();
         /// assert_eq!(s.capacity(), usize::MAX);
         /// assert_eq!(r.capacity(), usize::MAX);
+        /// ```
+        /// ```
+        /// let (s, r) = kanal::bounded_lazy::<u64>(32, 1_000_000);
+        /// assert_eq!(s.capacity(), 1_000_000);
+        /// assert_eq!(r.capacity(), 1_000_000);
         /// ```
         pub fn capacity(&self) -> usize {
             self.internal.capacity()
@@ -268,6 +286,78 @@ macro_rules! shared_impl {
             let internal = acquire_internal(&self.internal);
             internal.send_count == 0 && internal.recv_count == 0
         }
+
+        /// Returns whether both instances belong to the same channel.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// let (s, _r) = kanal::unbounded::<u64>();
+        /// let s2 = s.clone();
+        /// assert!(s.same_channel(&s2));
+        ///
+        /// let (s3, _r3) = kanal::unbounded::<u64>();
+        /// assert!(!s.same_channel(&s3));
+        /// ```
+        pub fn same_channel(&self, other: &Self) -> bool {
+            self.internal.same_channel(&other.internal)
+        }
+
+        /// Discards all messages currently available on the receive side.
+        ///
+        /// This removes every value from the channel queue and also accepts
+        /// values from senders that are blocked on a full or zero-capacity
+        /// channel, then drops those values. From the senders' point of view
+        /// the corresponding `send` operations complete successfully; the
+        /// data is simply discarded by this side.
+        ///
+        /// The channel itself stays open and keeps its queue buffer, so
+        /// `clear` does not allocate and later sends do not need to allocate
+        /// the buffer again. Messages that arrive after `clear` returns are
+        /// not affected.
+        ///
+        /// Returns [`ReceiveError`] if the receive side is already closed
+        /// (for example after [`close`](Self::close)).
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// let (s, r) = kanal::bounded(4);
+        /// s.send(1).unwrap();
+        /// s.send(2).unwrap();
+        /// assert_eq!(r.len(), 2);
+        /// r.clear().unwrap();
+        /// assert_eq!(r.len(), 0);
+        /// s.send(3).unwrap();
+        /// assert_eq!(r.recv().unwrap(), 3);
+        /// ```
+        pub fn clear(&self) -> Result<(), ReceiveError> {
+            let mut internal = acquire_internal(&self.internal);
+            if unlikely(internal.recv_count == 0) {
+                return Err(ReceiveError());
+            }
+            let senders = internal.take_sends();
+            // Take the queue out of the channel, so its messages are
+            // dropped after the lock is released.
+            let mut queue = core::mem::take(&mut internal.queue);
+            drop(internal);
+            // Complete the senders before any queued message is dropped: a
+            // message that panics on drop must not leave them waiting.
+            discard_sends(senders);
+            queue.clear();
+            // Give the emptied buffer back to the channel, unless the
+            // channel was closed or sends already allocated a buffer that
+            // is in use.
+            let mut internal = acquire_internal(&self.internal);
+            if internal.recv_count > 0
+                && internal.queue.is_empty()
+                && internal.queue.capacity() < queue.capacity()
+            {
+                core::mem::swap(&mut internal.queue, &mut queue);
+            }
+            drop(internal);
+            Ok(())
+        }
     };
 }
 
@@ -307,7 +397,7 @@ macro_rules! shared_send_impl {
                 return Ok(());
             }
             if cap > 0 && internal.queue.len() < cap {
-                internal.queue.push_back(data);
+                internal.enqueue(data, cap);
                 return Ok(());
             }
             Err(SendTimeoutError::Timeout(data))
@@ -351,7 +441,7 @@ macro_rules! shared_send_impl {
                     return Ok(());
                 }
                 if cap > 0 && internal.queue.len() < cap {
-                    internal.queue.push_back(data);
+                    internal.enqueue(data, cap);
                     return Ok(());
                 }
             }
@@ -424,6 +514,15 @@ macro_rules! shared_recv_impl {
                     notify.notify();
                     return Ok(Some(v));
                 }
+            } else if unlikely(!internal.queue.is_empty()) {
+                // a message delivered into a cancelled ReceiveFuture was
+                // re-queued by its drop; even rendezvous channels must
+                // consume it before the closed checks
+                // SAFETY: the queue was checked as non-empty under the lock
+                let v =
+                    unsafe { internal.queue.pop_front().unwrap_unchecked() };
+                drop(internal);
+                return Ok(Some(v));
             }
             if let Some(p) = internal.next_send() {
                 // SAFETY: it's safe to receive from owned signal once
@@ -487,6 +586,17 @@ macro_rules! shared_recv_impl {
                         notify.notify();
                         return Ok(Some(v));
                     }
+                } else if unlikely(!internal.queue.is_empty()) {
+                    // a message delivered into a cancelled ReceiveFuture
+                    // was re-queued by its drop; even rendezvous channels
+                    // must consume it before the closed checks
+                    // SAFETY: the queue was checked as non-empty under the
+                    // lock
+                    let v = unsafe {
+                        internal.queue.pop_front().unwrap_unchecked()
+                    };
+                    drop(internal);
+                    return Ok(Some(v));
                 }
                 if let Some(p) = internal.next_send() {
                     // SAFETY: it's safe to receive from owned signal once
@@ -560,15 +670,18 @@ macro_rules! shared_recv_impl {
             if unlikely(internal.recv_count == 0) {
                 return Err(ReceiveError());
             }
+            let required_cap = internal.queue.len() + internal.waiting_sends();
+            // Reserve room for every element we are about to drain;
+            // Vec::reserve guarantees capacity for `len + required_cap` and
+            // is a no-op when the existing capacity is already sufficient.
+            // It runs before the senders are detached: a reserve that
+            // panics on a capacity overflow leaves them in the waitlist,
+            // detached they would wait forever.
+            vec.reserve(required_cap);
             // Take the waiting senders and complete them after releasing
             // the lock, so unpark/wake side effects never run inside the
             // critical section.
             let senders = internal.take_sends();
-            let required_cap = internal.queue.len() + senders.len();
-            // Reserve room for every element we are about to drain;
-            // Vec::reserve guarantees capacity for `len + required_cap` and
-            // is a no-op when the existing capacity is already sufficient.
-            vec.reserve(required_cap);
             vec.extend(internal.queue.drain(..));
             drop(internal);
             for p in senders {
@@ -645,8 +758,7 @@ impl<T> Sender<T> {
             return Ok(());
         }
         if cap > 0 && internal.queue.len() < cap {
-            // SAFETY: MaybeUninit is acting like a ManuallyDrop
-            internal.queue.push_back(data);
+            internal.enqueue(data, cap);
             return Ok(());
         }
         let mut data = MaybeUninit::new(data);
@@ -692,7 +804,7 @@ impl<T> Sender<T> {
     /// // Move the sender and the buffer into a new thread that will
     /// // push as many items as the channel can accept.
     /// let handle = std::thread::spawn(move || {
-    ///     /// // Prepare a deque with several values
+    ///     // Prepare a deque with several values
     ///     let mut buf = VecDeque::from(vec![1, 2, 3, 4, 5]);
     ///     // `send_many` consumes items from the front of the deque.
     ///     // It returns `Ok(())` when all possible items have been sent
@@ -757,13 +869,7 @@ impl<T> Sender<T> {
                 continue;
             }
             if cap > 0 {
-                while internal.queue.len() < cap {
-                    if let Some(v) = elements.pop_front() {
-                        internal.queue.push_back(v);
-                    } else {
-                        return Ok(());
-                    }
-                }
+                internal.enqueue_from(elements, cap);
                 if unlikely(elements.is_empty()) {
                     return Ok(());
                 }
@@ -862,9 +968,7 @@ impl<T> Sender<T> {
             return Ok(());
         }
         if cap > 0 && internal.queue.len() < cap {
-            // SAFETY: MaybeUninit is used as a ManuallyDrop, and data in it is
-            // valid.
-            internal.queue.push_back(data);
+            internal.enqueue(data, cap);
             return Ok(());
         }
         let mut data = MaybeUninit::new(data);
@@ -963,6 +1067,15 @@ impl<T> Sender<T> {
 impl<T> AsyncSender<T> {
     /// Sends data asynchronously to the channel.
     ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned [`SendFuture`] before completion (e.g. when it
+    /// loses a `select!` race) never loses the message into the void: either
+    /// the send is cancelled and the message is dropped in place, or a
+    /// receiver had already committed to taking it, in which case the
+    /// delivery completes. A cancelled send therefore may still deliver its
+    /// message.
+    ///
     /// # Examples
     ///
     /// ```
@@ -1016,6 +1129,13 @@ impl<T> AsyncSender<T> {
     /// # anyhow::Ok(())
     /// # });
     /// ```
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned [`SendManyFuture`] before completion leaves
+    /// every unsent element (including one that was in flight in the wait
+    /// queue and got cancelled in time) in `elements`, so no element is
+    /// lost or destroyed by cancellation.
     #[inline(always)]
     pub fn send_many<'a, 'b>(
         &'a self,
@@ -1170,6 +1290,14 @@ impl<T> Receiver<T> {
                 notify.notify();
                 return Ok(v);
             }
+        } else if unlikely(!internal.queue.is_empty()) {
+            // a message delivered into a cancelled ReceiveFuture was
+            // re-queued by its drop; even rendezvous channels must consume
+            // it before the closed checks
+            // SAFETY: the queue was checked as non-empty under the lock
+            let v = unsafe { internal.queue.pop_front().unwrap_unchecked() };
+            drop(internal);
+            return Ok(v);
         }
         if let Some(p) = internal.next_send() {
             drop(internal);
@@ -1263,6 +1391,14 @@ impl<T> Receiver<T> {
                 notify.notify();
                 return Ok(v);
             }
+        } else if unlikely(!internal.queue.is_empty()) {
+            // a message delivered into a cancelled ReceiveFuture was
+            // re-queued by its drop; even rendezvous channels must consume
+            // it before the closed and deadline checks
+            // SAFETY: the queue was checked as non-empty under the lock
+            let v = unsafe { internal.queue.pop_front().unwrap_unchecked() };
+            drop(internal);
+            return Ok(v);
         }
         if let Some(p) = internal.next_send() {
             drop(internal);
@@ -1356,13 +1492,16 @@ impl<T> Receiver<T> {
         if unlikely(internal.recv_count == 0) {
             return Err(ReceiveError());
         }
+        let available = internal.queue.len() + internal.waiting_sends();
+        // Reserve before the senders are detached: a reserve that panics
+        // on a capacity overflow leaves them in the waitlist, detached
+        // they would wait forever.
+        vec.reserve(available);
         // Take the waiting senders and complete them after releasing
         // the lock, so unpark/wake side effects never run inside the
         // critical section.
         let senders = internal.take_sends();
-        let available = internal.queue.len() + senders.len();
         if available > 0 {
-            vec.reserve(available);
             vec.extend(internal.queue.drain(..));
             drop(internal);
             for p in senders {
@@ -1469,6 +1608,62 @@ impl<T> Receiver<T> {
         unsafe { transmute(self) }
     }
 
+    /// Returns a blocking iterator over the messages of the channel.
+    ///
+    /// Each call to `next` blocks like [`Self::recv`] until a message is
+    /// available, and returns `None` once the channel is closed or
+    /// terminated. After that the iterator keeps returning `None`.
+    ///
+    /// The iterator borrows the receiver, `for message in &receiver` is a
+    /// shorthand for it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::thread::spawn;
+    /// let (s, r) = kanal::bounded(0);
+    /// let t = spawn(move || {
+    ///     for i in 0..3 {
+    ///         s.send(i).unwrap();
+    ///     }
+    /// });
+    /// // ends when the sender is dropped
+    /// let received: Vec<_> = r.iter().collect();
+    /// assert_eq!(received, [0, 1, 2]);
+    /// // the receiver is still usable
+    /// assert!(r.is_terminated());
+    /// # t.join().unwrap();
+    /// ```
+    pub fn iter(&self) -> Iter<'_, T> {
+        Iter {
+            receiver: self,
+            terminated: false,
+        }
+    }
+
+    /// Returns a non-blocking iterator over the messages of the channel.
+    ///
+    /// Each call to `next` behaves like [`Self::try_recv`]: it returns a
+    /// message that is available right now, and `None` when there is none
+    /// or when the channel is closed. The iterator never blocks waiting
+    /// for a message, so a later call to `next` can return a message
+    /// again. To move all available messages at once prefer
+    /// [`Self::drain_into`], which takes the channel lock a single time.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let (s, r) = kanal::unbounded();
+    /// s.send(1).unwrap();
+    /// s.send(2).unwrap();
+    /// // the sender is alive, the iterator ends without waiting for it
+    /// let received: Vec<_> = r.try_iter().collect();
+    /// assert_eq!(received, [1, 2]);
+    /// ```
+    pub fn try_iter(&self) -> TryIter<'_, T> {
+        TryIter { receiver: self }
+    }
+
     shared_impl!();
 }
 
@@ -1480,40 +1675,70 @@ impl<T> Iterator for Receiver<T> {
     }
 }
 
+impl<'a, T> IntoIterator for &'a Receiver<T> {
+    type Item = T;
+    type IntoIter = Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// A blocking iterator over the messages of a channel, created by
+/// [`Receiver::iter`].
+pub struct Iter<'a, T> {
+    receiver: &'a Receiver<T>,
+    /// Set by the first failed receive. A message that a cancelled async
+    /// receive puts back to the queue can make a receive succeed after a
+    /// failed one, the flag keeps the iterator fused in that case too.
+    terminated: bool,
+}
+
+impl<T> Iterator for Iter<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if unlikely(self.terminated) {
+            return None;
+        }
+        let message = self.receiver.recv().ok();
+        self.terminated = message.is_none();
+        message
+    }
+}
+
+impl<T> core::iter::FusedIterator for Iter<'_, T> {}
+
+impl<T> fmt::Debug for Iter<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Iter {{ .. }}")
+    }
+}
+
+/// A non-blocking iterator over the messages of a channel, created by
+/// [`Receiver::try_iter`].
+pub struct TryIter<'a, T> {
+    receiver: &'a Receiver<T>,
+}
+
+impl<T> Iterator for TryIter<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.receiver.try_recv().ok().flatten()
+    }
+}
+
+impl<T> fmt::Debug for TryIter<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TryIter {{ .. }}")
+    }
+}
+
 #[cfg(feature = "async")]
 impl<T> AsyncReceiver<T> {
     /// Returns a [`ReceiveFuture`] to receive data from the channel
     /// asynchronously.
-    ///
-    /// # Cancellation and Polling Considerations
-    ///
-    /// Due to current limitations in Rust's handling of future cancellation, if
-    /// a `ReceiveFuture` is dropped exactly at the time when new data is
-    /// written to the channel, it may result in the loss of the received
-    /// value. This behavior although memory-safe stems from the fact that
-    /// Rust does not provide a built-in, correct mechanism for cancelling
-    /// futures.
-    ///
-    /// On channels with a non-zero capacity, a value caught in this window is
-    /// pushed back to the front of the channel queue instead of being lost.
-    /// Because this happens after the delivery, the queue may momentarily
-    /// hold one element more than `capacity()`, so `len()` can transiently
-    /// exceed the capacity until the extra element is consumed. Only
-    /// zero-capacity (rendezvous) channels can still lose the value in this
-    /// window.
-    ///
-    /// Additionally, it is important to note that constructs such as
-    /// `tokio::select!` are not correct to use with kanal async channels.
-    /// Kanal's design does not rely on the conventional `poll` mechanism to
-    /// read messages. Because of its internal optimizations, the future may
-    /// complete without receiving the final poll, which prevents proper
-    /// handling of the message.
-    ///
-    /// As a result, once the `ReceiveFuture` is polled for the first time
-    /// (which registers the request to receive data), the programmer must
-    /// commit to completing the polling process. This ensures that messages
-    /// are correctly delivered and avoids potential race conditions associated
-    /// with cancellation.
     ///
     /// # Examples
     ///
@@ -1530,6 +1755,16 @@ impl<T> AsyncReceiver<T> {
     /// # anyhow::Ok(())
     /// # });
     /// ```
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned [`ReceiveFuture`] before completion (e.g. when
+    /// it loses a `select!` race) never loses a message: a message that was
+    /// already delivered into the cancelled future is handed to the next
+    /// waiting receiver, or re-queued at the front of the channel queue
+    /// otherwise, preserving FIFO order. The re-queue may transiently hold
+    /// one message above the channel capacity, even for rendezvous
+    /// channels.
     #[inline(always)]
     pub fn recv(&'_ self) -> ReceiveFuture<'_, T> {
         ReceiveFuture::new_ref(&self.internal)
@@ -1537,6 +1772,14 @@ impl<T> AsyncReceiver<T> {
     /// Creates a asynchronous stream for the channel to receive messages,
     /// [`ReceiveStream`] borrows the [`AsyncReceiver`], after dropping it,
     /// receiver will be available and usable again.
+    ///
+    /// # Cancel safety
+    ///
+    /// The stream is fully cancel-safe: dropping it at any point, or
+    /// cancelling a `next()` call in a `select!` race, never loses a
+    /// message. A message delivered during cancellation is either returned
+    /// by the next `next()` call, handed to another waiting receiver, or
+    /// re-queued into the channel.
     ///
     /// # Examples
     ///
@@ -1745,7 +1988,7 @@ impl<T> Clone for AsyncReceiver<T> {
 /// assert_eq!(total, 39600);
 /// ```
 pub fn bounded<T>(size: usize) -> (Sender<T>, Receiver<T>) {
-    let internal = Internal::new(true, size);
+    let internal = Internal::new(size, size);
     (
         Sender {
             internal: internal.clone_unchecked(),
@@ -1779,7 +2022,141 @@ pub fn bounded<T>(size: usize) -> (Sender<T>, Receiver<T>) {
 /// ```
 #[cfg(feature = "async")]
 pub fn bounded_async<T>(size: usize) -> (AsyncSender<T>, AsyncReceiver<T>) {
-    let internal = Internal::new(true, size);
+    let internal = Internal::new(size, size);
+    (
+        AsyncSender {
+            internal: internal.clone_unchecked(),
+        },
+        AsyncReceiver { internal },
+    )
+}
+
+/// Creates a new sync bounded channel that allocates its queue on demand,
+/// and returns [`Sender`] and [`Receiver`] of the channel for type T, you can
+/// get access to async API of [`AsyncSender`] and [`AsyncReceiver`] with
+/// `to_sync`, `as_async` or `clone_sync` based on your requirements, by
+/// calling them on sender or receiver.
+///
+/// The channel keeps the contract of [`bounded`] with a size of `max`: once
+/// `max` messages wait in the queue, `send` waits for room, `try_send` fails
+/// and `send_timeout` waits with a deadline. What changes is when the memory
+/// is paid for. [`bounded`] allocates all of its slots at construction; this
+/// channel opens with room for `initial` messages and doubles its queue
+/// when it runs out of room, the way [`unbounded`] does, without ever
+/// allocating more than `max` slots. A generous upper bound therefore costs
+/// nothing until the traffic arrives: `bounded_lazy(32, 10_000_000)` starts
+/// with 32 slots and stops at ten million messages.
+///
+/// The upper bound is still yours to choose and defend, see
+/// [Unbounded Channels Are Mostly a Mistake](https://fereidani.com/unbounded-channels-are-mostly-a-mistake)
+/// for the reasoning and for ways to pick the number.
+///
+/// # Growth
+///
+/// Like [`unbounded`], the queue grows while the channel lock is held, by
+/// moving the waiting messages into a buffer twice the size, and it does not
+/// shrink afterwards: the memory in use follows the largest backlog the
+/// channel has seen, up to `max` slots. If your backlog regularly reaches
+/// `max`, [`bounded`] gives the same behavior without the growth steps.
+///
+/// # Arguments
+///
+/// * `initial` - count of messages the queue has room for at construction; 0
+///   allocates nothing until the first message has to wait in the queue. Values
+///   greater than `max` are lowered to `max`, which makes the channel identical
+///   to `bounded(max)`.
+/// * `max` - count of messages the queue can hold at most; 0 creates a
+///   rendezvous channel like `bounded(0)`. With `usize::MAX` there is no upper
+///   bound and the channel acts like [`unbounded`].
+///
+/// # Examples
+///
+/// ```
+/// use std::thread::spawn;
+///
+/// // room for 32 messages now, for 100_000 messages at most
+/// let (s, r) = kanal::bounded_lazy(32, 100_000);
+/// assert_eq!(s.capacity(), 100_000);
+///
+/// let t = spawn(move || {
+///     // the queue grows on demand while the receiver is behind
+///     for i in 0..10_000 {
+///         s.send(i).unwrap();
+///     }
+/// });
+///
+/// for i in 0..10_000 {
+///     assert_eq!(r.recv().unwrap(), i);
+/// }
+/// # t.join().unwrap();
+/// ```
+///
+/// The upper bound is enforced like the size of a bounded channel:
+///
+/// ```
+/// let (s, r) = kanal::bounded_lazy(1, 2);
+/// s.try_send(1).unwrap();
+/// s.try_send(2).unwrap();
+/// // the queue is full, the channel says no
+/// assert!(s.is_full());
+/// assert!(s.try_send(3).unwrap_err().is_timeout());
+/// assert_eq!(r.recv().unwrap(), 1);
+/// s.try_send(3).unwrap();
+/// ```
+pub fn bounded_lazy<T>(initial: usize, max: usize) -> (Sender<T>, Receiver<T>) {
+    let internal = Internal::new(initial.min(max), max);
+    (
+        Sender {
+            internal: internal.clone_unchecked(),
+        },
+        Receiver { internal },
+    )
+}
+
+/// Creates a new async bounded channel that allocates its queue on demand,
+/// and returns [`AsyncSender`] and [`AsyncReceiver`] of the channel for type
+/// T, you can get access to sync API of [`Sender`] and [`Receiver`] with
+/// `to_sync`, `as_async` or `clone_sync` based on your requirements, by
+/// calling them on async sender or receiver.
+///
+/// The channel keeps the contract of [`bounded_async`] with a size of `max`:
+/// once `max` messages wait in the queue, `send` waits for room and
+/// `try_send` fails. What changes is when the memory is paid for.
+/// [`bounded_async`] allocates all of its slots at construction; this
+/// channel opens with room for `initial` messages and doubles its queue
+/// when it runs out of room, the way [`unbounded_async`] does, without ever
+/// allocating more than `max` slots. See [`bounded_lazy`] for the details
+/// of the growth and of the arguments.
+///
+/// # Examples
+///
+/// ```
+/// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+/// use tokio::spawn as co;
+///
+/// // room for 32 messages now, for 100_000 messages at most
+/// let (s, r) = kanal::bounded_lazy_async(32, 100_000);
+///
+/// co(async move {
+///     // the queue grows on demand while the receiver is behind
+///     for i in 0..10_000 {
+///         s.send(i).await?;
+///     }
+///     anyhow::Ok(())
+/// });
+///
+/// for i in 0..10_000 {
+///     assert_eq!(r.recv().await?, i);
+/// }
+/// anyhow::Ok(())
+/// # });
+/// ```
+#[cfg(feature = "async")]
+pub fn bounded_lazy_async<T>(
+    initial: usize,
+    max: usize,
+) -> (AsyncSender<T>, AsyncReceiver<T>) {
+    let internal = Internal::new(initial.min(max), max);
     (
         AsyncSender {
             internal: internal.clone_unchecked(),
@@ -1802,6 +2179,14 @@ const UNBOUNDED_STARTING_SIZE: usize = 32;
 /// substantially. This behavior is intentional and considered as a warmup
 /// phase. If such growth is undesirable, consider using a bounded channel with
 /// an appropriate queue size.
+///
+/// # Note
+/// If you know the upper limit of your queue, use [`bounded_lazy`] instead of
+/// this channel. It allocates its queue on demand in the same way, so it
+/// uses no more memory than an unbounded channel, but its queue stops
+/// growing at the limit you give it: a receiver that falls behind then makes
+/// the senders wait, instead of growing the queue until the process runs out
+/// of memory.
 ///
 /// # Examples
 ///
@@ -1827,7 +2212,7 @@ const UNBOUNDED_STARTING_SIZE: usize = 32;
 /// assert_eq!(total, 39600);
 /// ```
 pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
-    let internal = Internal::new(false, UNBOUNDED_STARTING_SIZE);
+    let internal = Internal::new(UNBOUNDED_STARTING_SIZE, usize::MAX);
     (
         Sender {
             internal: internal.clone_unchecked(),
@@ -1848,6 +2233,14 @@ pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
 /// phase. If such growth is undesirable, consider using a bounded channel with
 /// an appropriate queue size.
 ///
+/// # Note
+/// If you know the upper limit of your queue, use [`bounded_lazy_async`]
+/// instead of this channel. It allocates its queue on demand in the same way,
+/// so it uses no more memory than an unbounded channel, but its queue stops
+/// growing at the limit you give it: a receiver that falls behind then makes
+/// the senders wait, instead of growing the queue until the process runs out
+/// of memory.
+///
 /// # Examples
 ///
 /// ```
@@ -1867,7 +2260,7 @@ pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
 /// ```
 #[cfg(feature = "async")]
 pub fn unbounded_async<T>() -> (AsyncSender<T>, AsyncReceiver<T>) {
-    let internal = Internal::new(false, UNBOUNDED_STARTING_SIZE);
+    let internal = Internal::new(UNBOUNDED_STARTING_SIZE, usize::MAX);
     (
         AsyncSender {
             internal: internal.clone_unchecked(),
